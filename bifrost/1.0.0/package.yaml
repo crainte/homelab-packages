@@ -1,0 +1,405 @@
+format: 2
+name: bifrost
+version: "0.3.0"
+revision: 1.0.0
+
+requires:
+  recursive-dns: ">=1"
+  postgresql: ^16
+  external-secrets: ^2.12.0
+
+imports:
+  configMap: ">=1.32"
+  statefulSet: ">=1.32"
+  service: ">=1.32"
+  podDisruptionBudget: ">=1.32"
+
+inputs:
+  replicas:
+    type: integer
+    default: 3
+  minAvailable:
+    type: integer
+    default: 2
+  storageSize:
+    type: string
+    default: 1Gi
+  config:
+    type: string
+    description: Bifrost Erlang structural configuration.
+    default: |
+      {upstreams, [[{address, "192.0.2.10"}, {port, 53}]]}.
+      {cache, [{max_ttl, 3600}, {min_ttl, 60}, {max_entries, 100000}]}.
+      {network, [{listen_address, "0.0.0.0"}, {listen_port, 5454}, {unix_socket_path, "/run/bifrost/ipc.sock"}]}.
+      {blocking, [{mode, zero_ip}, {custom_ip, ""}]}.
+      {database, [{host, "postgresql.infra.svc.cluster.local"}, {port, 5432}, {name, "bifrost"}, {user, "bifrost"}]}.
+  secretStore:
+    name:
+      type: string
+      required: true
+      description: External Secrets store holding the Bifrost application credentials.
+    kind:
+      type: string
+      default: ClusterSecretStore
+      description: Kind of the store (ClusterSecretStore or SecretStore).
+  anycastDnsIpA:
+    type: string
+    default: 172.16.16.53
+  anycastDnsIpB:
+    type: string
+    default: 172.16.16.54
+  webLoadBalancerIp:
+    type: string
+    default: 172.16.16.55
+  lanDnsResolvers:
+    # Bifrost pods carry `yggdrasil.io/lan-access`, which exempts them from the
+    # cluster baseline egress deny; bifrost-egress-guard re-applies that deny in
+    # its place. Each list holds the CIDRs (normally /32 gateways) inside that
+    # RFC1918 block that bifrost may reach on port 53 only — Cilium rejects an
+    # `except` outside its block, hence one list per block. Empty = no hole.
+    in10:
+      type: list<string>
+      default: []
+    in172:
+      type: list<string>
+      default: []
+    in192:
+      type: list<string>
+      default: []
+
+config-maps:
+  - name: bifrost-config
+    data:
+      config.yaml:
+        $ref: inputs.config
+
+external-secrets:
+  - name: bifrost-credentials
+    spec:
+      refreshInterval: 1h
+      secretStoreRef:
+        name:
+          $ref: inputs.secretStore.name
+        kind:
+          $ref: inputs.secretStore.kind
+      target:
+        name: bifrost-credentials
+        creationPolicy: Owner
+        deletionPolicy: Retain
+      data:
+        - secretKey: BIFROST_ADMIN_PASSWORD_HASH
+          remoteRef:
+            key: BIFROST_ADMIN_PASSWORD_HASH
+        - secretKey: BIFROST_ADMIN_USER
+          remoteRef:
+            key: BIFROST_ADMIN_USER
+        - secretKey: BIFROST_COOKIE
+          remoteRef:
+            key: BIFROST_COOKIE
+        - secretKey: BIFROST_DB_PASSWORD
+          remoteRef:
+            key: BIFROST_DB_PASSWORD
+        - secretKey: BIFROST_SESSION_SECRET
+          remoteRef:
+            key: BIFROST_SESSION_SECRET
+
+stateful-sets:
+  - name: bifrost
+    dependsOn:
+      - external-secrets/bifrost-credentials
+    metadata:
+      labels:
+        yggdrasil.io/lan-access: bifrost-egress-guard
+    spec:
+      serviceName: bifrost-headless
+      replicas:
+        $ref: inputs.replicas
+      podManagementPolicy: Parallel
+      selector:
+        matchLabels:
+          app: bifrost
+      template:
+        metadata:
+          labels:
+            yggdrasil.io/lan-access: bifrost-egress-guard
+            app: bifrost
+        spec:
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            fsGroup: 65534
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: bifrost
+              image: ghcr.io/crainte/bifrost:0.3.0
+              imagePullPolicy: IfNotPresent
+              ports:
+                - name: dns-udp
+                  containerPort: 5454
+                  protocol: UDP
+                - name: dns-tcp
+                  containerPort: 5454
+                  protocol: TCP
+                - name: web
+                  containerPort: 8081
+                  protocol: TCP
+                - name: epmd
+                  containerPort: 4369
+                  protocol: TCP
+                - name: erldist
+                  containerPort: 9100
+                  protocol: TCP
+              env:
+                - name: POD_NAME
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.name
+                - name: POD_NAMESPACE
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.namespace
+                - name: BIFROST_CONFIG_PATH
+                  value: /etc/bifrost/config.yaml
+                - name: BIFROST_RUST_BIN
+                  value: /usr/local/bin/bifrost-resolver
+                - name: BIFROST_LISTEN_ADDR
+                  value: 0.0.0.0:5454
+                - name: BIFROST_DIST_NAME
+                  value: -name bifrost@$(POD_NAME).bifrost-headless.$(POD_NAMESPACE).svc.cluster.local
+                - name: ERL_DIST_PORT
+                  value: "9100"
+                - name: BIFROST_CLUSTER_SERVICE
+                  value: bifrost-headless.$(POD_NAMESPACE).svc.cluster.local
+                - name: RUST_LOG
+                  value: bifrost_resolver=info
+                - name: BIFROST_COOKIE
+                  valueFrom:
+                    secretKeyRef:
+                      name: bifrost-credentials
+                      key: BIFROST_COOKIE
+                - name: BIFROST_DB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: bifrost-credentials
+                      key: BIFROST_DB_PASSWORD
+                - name: BIFROST_SESSION_SECRET
+                  valueFrom:
+                    secretKeyRef:
+                      name: bifrost-credentials
+                      key: BIFROST_SESSION_SECRET
+                - name: BIFROST_ADMIN_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: bifrost-credentials
+                      key: BIFROST_ADMIN_USER
+                - name: BIFROST_ADMIN_PASSWORD_HASH
+                  valueFrom:
+                    secretKeyRef:
+                      name: bifrost-credentials
+                      key: BIFROST_ADMIN_PASSWORD_HASH
+              volumeMounts:
+                - name: configmap-bifrost-config
+                  mountPath: /etc/bifrost/config.yaml
+                  subPath: config.yaml
+                  readOnly: true
+                - name: mnesia
+                  mountPath: /var/lib/bifrost/mnesia
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: [ALL]
+              startupProbe:
+                httpGet:
+                  path: /api/health/live
+                  port: web
+                periodSeconds: 5
+                failureThreshold: 24
+              livenessProbe:
+                httpGet:
+                  path: /api/health/live
+                  port: web
+                periodSeconds: 15
+                timeoutSeconds: 3
+                failureThreshold: 4
+              readinessProbe:
+                httpGet:
+                  path: /api/health
+                  port: web
+                periodSeconds: 10
+                timeoutSeconds: 3
+                failureThreshold: 3
+          volumes:
+            - name: configmap-bifrost-config
+              configMap:
+                name: bifrost-config
+      volumeClaimTemplates:
+        - metadata:
+            name: mnesia
+          spec:
+            accessModes: [ReadWriteOnce]
+            resources:
+              requests:
+                storage:
+                  $ref: inputs.storageSize
+
+services:
+  - name: bifrost-headless
+    target: bifrost
+    spec:
+      clusterIP: None
+      publishNotReadyAddresses: true
+      ports:
+        - name: dns-udp
+          port: 5454
+          targetPort: dns-udp
+          protocol: UDP
+        - name: dns-tcp
+          port: 5454
+          targetPort: dns-tcp
+          protocol: TCP
+        - name: epmd
+          port: 4369
+          targetPort: epmd
+          protocol: TCP
+        - name: erldist
+          port: 9100
+          targetPort: erldist
+          protocol: TCP
+  - name: bifrost-dns-anycast-a
+    target: bifrost
+    spec:
+      type: LoadBalancer
+      externalTrafficPolicy: Local
+      loadBalancerIP:
+        $ref: inputs.anycastDnsIpA
+      ports:
+        - name: dns-udp
+          port: 53
+          targetPort: dns-udp
+          protocol: UDP
+        - name: dns-tcp
+          port: 53
+          targetPort: dns-tcp
+          protocol: TCP
+  - name: bifrost-dns-anycast-b
+    target: bifrost
+    spec:
+      type: LoadBalancer
+      externalTrafficPolicy: Local
+      loadBalancerIP:
+        $ref: inputs.anycastDnsIpB
+      ports:
+        - name: dns-udp
+          port: 53
+          targetPort: dns-udp
+          protocol: UDP
+        - name: dns-tcp
+          port: 53
+          targetPort: dns-tcp
+          protocol: TCP
+  - name: bifrost-web
+    target: bifrost
+    spec:
+      type: LoadBalancer
+      loadBalancerIP:
+        $ref: inputs.webLoadBalancerIp
+      ports:
+        - name: web
+          port: 8081
+          targetPort: web
+          protocol: TCP
+
+pod-disruption-budgets:
+  - name: bifrost
+    spec:
+      minAvailable:
+        $ref: inputs.minAvailable
+
+network-policies:
+  - name: bifrost
+    spec:
+      podSelector:
+        $ref: stateful-sets/bifrost.spec.selector
+      policyTypes: [Ingress]
+      ingress:
+        - ports:
+            - port: 5454
+              protocol: UDP
+            - port: 5454
+              protocol: TCP
+            - port: 8081
+              protocol: TCP
+        - from:
+            - podSelector:
+                $ref: stateful-sets/bifrost.spec.selector
+          ports:
+            - port: 4369
+              protocol: TCP
+            - port: 9100
+              protocol: TCP
+
+# Cilium's CRDs are installed outside Onigiri (no provider package), so this
+# API is unknown to Oni's typed model: an intentional `resources:` escape.
+resources:
+  - name: bifrost-egress-guard
+    object:
+      apiVersion: cilium.io/v2
+      # Cluster-scoped: Onigiri cannot inject the instance namespace into a CRD
+      # kind, and selecting on the opt-out label value means every pod that
+      # claims this guard is covered by it, wherever it runs.
+      kind: CiliumClusterwideNetworkPolicy
+      metadata:
+        name: bifrost-egress-guard
+      spec:
+        description: >-
+          Replaces the cluster baseline egress deny for bifrost pods (they opt out
+          via the yggdrasil.io/lan-access pod label). Same denies as the baseline,
+          except the configured LAN resolvers, which are reachable on port 53 only.
+          Keep in sync with CiliumClusterwideNetworkPolicy baseline-protect-infra.
+        endpointSelector:
+          matchLabels:
+            yggdrasil.io/lan-access: bifrost-egress-guard
+        enableDefaultDeny:
+          egress: false
+          ingress: false
+        egressDeny:
+          - toCIDRSet:
+              - cidr: 10.0.0.0/8
+                except:
+                  $ref: inputs.lanDnsResolvers.in10
+              - cidr: 172.16.0.0/12
+                except:
+                  $ref: inputs.lanDnsResolvers.in172
+              - cidr: 192.168.0.0/16
+                except:
+                  $ref: inputs.lanDnsResolvers.in192
+              - cidr: 100.64.0.0/10
+              - cidr: 169.254.0.0/16
+          # Excepted resolvers are DNS-only: every other port to private ranges
+          # stays denied. Already covered by the rule above for non-excepted
+          # addresses, so this never depends on the resolver lists being non-empty.
+          - toCIDRSet:
+              - cidr: 10.0.0.0/8
+              - cidr: 172.16.0.0/12
+              - cidr: 192.168.0.0/16
+            toPorts:
+              - ports:
+                  - {port: "1", endPort: 52, protocol: TCP}
+                  - {port: "54", endPort: 65535, protocol: TCP}
+                  - {port: "1", endPort: 52, protocol: UDP}
+                  - {port: "54", endPort: 65535, protocol: UDP}
+          - toEntities: [host, remote-node]
+            toPorts:
+              - ports:
+                  - {port: "50000", endPort: 50001, protocol: TCP}
+                  - {port: "2379", endPort: 2380, protocol: TCP}
+                  - {port: "10250", protocol: TCP}
+                  - {port: "10257", protocol: TCP}
+                  - {port: "10259", protocol: TCP}
+                  - {port: "179", protocol: TCP}
+                  - {port: "4240", protocol: TCP}
+                  - {port: "4244", protocol: TCP}
+                  - {port: "9962", endPort: 9965, protocol: TCP}
+                  - {port: "8472", protocol: UDP}
